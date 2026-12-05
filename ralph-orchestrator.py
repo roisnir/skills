@@ -24,6 +24,7 @@ from pathlib import Path
 MODEL    = "opus"
 IGNORE   = "ultra-ralph"            # skip issues/PRs with this label, this session
 PRODUCT_LABEL = "product-approved"  # stamped when the product phase is agreed with the reporter
+AUTO_LABEL = "agent-approved"       # on an auto_approve repo: counts as approval AND licenses auto-merge
 HERE = Path(__file__).resolve().parent            # scripts ship next to this file — portable across hosts
 RALPH_SH = str(HERE / "ralph.sh")
 RALPH_CLAUDE = str(HERE / "ralph-claude.sh")      # wrapper: always tags usage_mode=ralph
@@ -56,6 +57,8 @@ def _norm_repo(repo, val):
         spec["worktrees"] = os.path.expanduser(spec["worktrees"])
     spec.setdefault("worktrees", str(Path(spec["path"]).parent / (Path(spec["path"]).name + "-wt")))
     spec["owner"] = repo.split("/")[0]
+    spec["auto_approve"] = bool(spec.get("auto_approve"))   # opt-in: AUTO_LABEL approves + merges
+    spec.setdefault("default_branch", "master")
     return spec
 
 
@@ -121,7 +124,40 @@ def build_instruction(p, opts):
     pid, fid = p["project_id"], p["status_field_id"]
     notes = f"\n   - Project-specific notes: {p['notes']}" if p.get("notes") else ""
     repolines = "\n".join(f"  - {r}: local clone {spec['path']}, worktrees under {spec['worktrees']}"
+                          + (f", default branch `{spec['default_branch']}` (use it wherever this "
+                             f"text says master)" if spec["default_branch"] != "master" else "")
+                          + (" [AUTO-APPROVE]" if spec["auto_approve"] else "")
                           for r, spec in p["repos"].items())
+    auto = [r for r, spec in p["repos"].items() if spec["auto_approve"]]
+    autoblock = "" if not auto else f"""
+
+AUTO-APPROVE repos ({", ".join(auto)}) — these rules OVERRIDE the human gates above, for items in
+those repos ONLY. Never apply `{AUTO_LABEL}` to, or auto-merge in, any other repo.
+  ESCALATION TRIGGERS — an item or PR that touches ANY of these goes to `Ready For Human` with a
+  comment naming the trigger, and is never auto-approved or auto-merged: a migration that drops or
+  rewrites existing data; auth, secrets, or internet exposure; the Claude call budget/concurrency;
+  a new external service or paid dependency; a product decision not covered by the agreed brief; a
+  major design dilemma (two reasonable approaches with lasting consequences); a slice that is L/XL
+  and cannot be split. Also follow the repo's CLAUDE.md / docs/PLAN.md guidelines.
+  - PRODUCT phase: post the Product Brief as usual, then — if no trigger applies — confirm it
+    yourself: stamp `{PRODUCT_LABEL}` and continue straight into the TECHNICAL phase in the same pass
+    (do not wait in `Needs Info`). If the brief needs the reporter's input, behave as normal.
+  - TECHNICAL phase: after the Technical Plan, if the item is XS/S/M and no trigger applies, add the
+    `{AUTO_LABEL}` label (create it if missing: `gh label create {AUTO_LABEL} -R <repo> --color
+    5319E7 --description "approved by the orchestrator under the repo guidelines" 2>/dev/null || true`)
+    and set `Ready For Agent`. `{AUTO_LABEL}` on a `Ready For Agent` item counts as the human
+    "approved" comment for dispatch.
+  - Dispatch on an `{AUTO_LABEL}` item honours "Blocked by #n" lines in the issue body: do not
+    dispatch while any blocker is still open.
+  - MERGE: every executor for an `{AUTO_LABEL}` item gets this appended to its prompt: "After the PR
+    is open and CI is green, run /code-review on the PR. Fix every important finding (/tdd), push,
+    and re-review — at most 2 fix rounds. If the review is clean and no escalation trigger applies,
+    merge with `gh pr merge <pr> --squash --delete-branch`, then follow the repo CLAUDE.md
+    post-merge verification. Otherwise comment why and set Status `Ready For Human`."
+    And on every pass: an `In review` `{AUTO_LABEL}` item whose PR has CI `pass`, is MERGEABLE, and
+    has no LIVE executor has a stranded merge step — relaunch a detached executor in its worktree
+    with just that review-and-merge instruction. After a merge: set Status `Done`, remove the
+    worktree."""
     routing = ("This Project spans MULTIPLE repos. Every project item carries its own repo in "
                "`content.repository` (from item-list) — do ALL git, PR, label, and worktree work in "
                "THAT repo, using its clone/worktrees path below:" if len(p["repos"]) > 1
@@ -216,7 +252,13 @@ never re-open the product discussion on an item that already has it.
           Monitor, keep status updated, open a PR, confirm CI green.
    Every background executor must, on completion, `touch "{WAKE}"` and set the item's Status to
    `In review` once its PR is open and CI green (or `Ready For Human` if it failed). When a feature's
-   PR is merged, set Status `Done` and remove its worktree with `git worktree remove`.
+   PR is merged, set Status `Done`, TERMINATE any process still running with its cwd at/under that
+   item's worktree (same readlink check as above; `kill` = SIGTERM; a finished executor must not
+   linger: on this host they pile up and push the machine into swap), stop any docker container that
+   executor started for tests (names containing the issue number, e.g. `<repo>-test-db-<n>`), then
+   remove its worktree with `git worktree remove`. Every executor prompt you write MUST end with:
+   "When you are finished, exit. Do not schedule wakeups, loops or monitors, and do not retry board
+   updates more than once; the orchestrator reconciles status."
    One worktree/branch/PR per feature — never bundle features.
 
 4. Unblock `In review` PRs. A PR in `In review` is NOT finished, and nothing else in this loop
@@ -244,7 +286,7 @@ never re-open the product discussion on an item that already has it.
        On completion it `touch "{WAKE}"` and sets Status back to `In review` (or `Ready For Human`
        if it stopped on a product decision).
 
-All sub-agents run in auto permission mode. Keep diffs minimal. Do not touch `{IGNORE}` items.
+All sub-agents run in auto permission mode. Keep diffs minimal. Do not touch `{IGNORE}` items.{autoblock}
 """
 
 
@@ -261,20 +303,29 @@ def env():
 
 
 # ── triggers / state ────────────────────────────────────────────────────────────
-def gh_fingerprint(projects):
-    """{repo+kind+number: updatedAt} for open issues+PRs across every repo, excluding the ignore label."""
+def gh_fingerprint(projects, run=None):
+    """{repo#number: updatedAt} for open issues+PRs across every repo (ignore label excluded), or None
+    if ANY repo could not be read.
+
+    ponytail: REST (`/issues` lists issues AND PRs) so the 60s poll draws on the core quota, not the
+    GraphQL one the passes and executors need. None on failure is load-bearing: an empty/partial
+    fingerprint used to read as "the board changed", which fired a pass, which burned more quota,
+    which failed again — a self-sustaining rate-limit storm."""
+    run = run or subprocess.run
     fp = {}
     for p in projects:
         for repo in p["repos"]:
-            for kind in ("issue", "pr"):
-                out = subprocess.run(
-                    ["gh", kind, "list", "-R", repo, "--state", "open", "--limit", "200",
-                     "--json", "number,updatedAt,labels"],
-                    capture_output=True, text=True)
-                for it in json.loads(out.stdout or "[]"):
-                    if any(l["name"] == IGNORE for l in it.get("labels", [])):
-                        continue
-                    fp[f"{repo}{kind}{it['number']}"] = it["updatedAt"]
+            out = run(["gh", "api", "--paginate", f"repos/{repo}/issues?state=open&per_page=100",
+                       "--jq", ".[] | [.number, .updated_at, ([.labels[].name] | join(\",\"))] | @tsv"],
+                      capture_output=True, text=True)
+            if out.returncode:
+                log(f"!! fingerprint {repo}: {(out.stderr or '').strip()[:120] or 'gh failed'}")
+                return None
+            for line in (out.stdout or "").splitlines():
+                num, updated, labels = (line.split("\t") + ["", ""])[:3]
+                if IGNORE in labels.split(","):
+                    continue
+                fp[f"{repo}#{num}"] = updated
     return fp
 
 
@@ -314,10 +365,34 @@ def _ci(rollup):
     return "pass"
 
 
+def _rest(path):
+    """gh REST GET -> parsed JSON ([] / {} on failure). Core quota, not GraphQL: the board scan runs
+    on every wake, and GraphQL list calls with statusCheckRollup kept tripping the secondary limit."""
+    r = subprocess.run(["gh", "api", path], capture_output=True, text=True)
+    if r.returncode or not r.stdout.strip():
+        log(f"!! gh api {path[:60]}: {r.stderr.strip()[:160] or 'empty output'}")
+        return None
+    return json.loads(r.stdout)
+
+
+_MERGEABLE = {True: "MERGEABLE", False: "CONFLICTING", None: "UNKNOWN"}
+
+
+def _pr_rest(repo, n):
+    """One open PR in the GraphQL-ish shape the rest of the scan expects."""
+    d = _rest(f"repos/{repo}/pulls/{n}") or {}
+    runs = (_rest(f"repos/{repo}/commits/{(d.get('head') or {}).get('sha', 'HEAD')}/check-runs?per_page=100")
+            or {}).get("check_runs") or []
+    return {"number": n, "headRefName": (d.get("head") or {}).get("ref", ""),
+            "mergeable": _MERGEABLE.get(d.get("mergeable"), "UNKNOWN"),
+            "mergeStateStatus": (d.get("mergeable_state") or "").upper(),
+            "statusCheckRollup": [{"conclusion": (c.get("conclusion") or "").upper() or None,
+                                   "state": (c.get("status") or "").upper()} for c in runs]}
+
+
 def _repo_ctx(repo, path):
     """(open PRs, branch->worktree-path map) for one repo, for the status join."""
-    prs = _json(["gh", "pr", "list", "-R", repo, "--state", "open", "--limit", "200",
-                 "--json", "number,headRefName,statusCheckRollup,mergeable,mergeStateStatus"])
+    prs = [_pr_rest(repo, q["number"]) for q in (_rest(f"repos/{repo}/pulls?state=open&per_page=100") or [])]
     wt, wpath = {}, None
     for line in subprocess.run(["git", "-C", path, "worktree", "list", "--porcelain"],
                                capture_output=True, text=True).stdout.splitlines():
@@ -413,10 +488,12 @@ def _after(t, ref, grace=0):
     return (fix(t) - fix(ref)).total_seconds() > grace
 
 
-def classify(bi, comments=(), reviews=(), commits=(), live=False, bot="", since=""):
+def classify(bi, comments=(), reviews=(), commits=(), live=False, bot="", since="", auto=False):
     """Which actionable rule `bi` matches, or None. Pure: all board state arrives as arguments.
 
-    `since` is when the item's Status was last set (see status_since)."""
+    `since` is when the item's Status was last set (see status_since). `auto` = the item's repo opted
+    in to auto_approve; only then does AUTO_LABEL stand in for a human approval / license a merge."""
+    auto = auto and AUTO_LABEL in bi.labels
     human = [c for c in comments if not _is_agent(c, bot)]
     if bi.status in ("Backlog", "Needs Triage") and PRODUCT_LABEL not in bi.labels:
         return "product"
@@ -425,7 +502,7 @@ def classify(bi, comments=(), reviews=(), commits=(), live=False, bot="", since=
         if _after(_newest(human, "createdAt"), ours):
             return "technical"
     if bi.status == "Ready For Agent":
-        if any("approved" in (c.get("body") or "").lower() for c in human):
+        if auto or any("approved" in (c.get("body") or "").lower() for c in human):
             return "dispatch"
     if bi.status == "In progress" and not live and not bi.pr:
         return "reconcile"                      # dead executor wedging a slot — the #1 failure mode
@@ -437,6 +514,8 @@ def classify(bi, comments=(), reviews=(), commits=(), live=False, bot="", since=
         pr = bi.pr or {}                        # UNKNOWN = GitHub still recomputing, not a verdict
         if pr.get("mergeable") == "CONFLICTING" or pr.get("mergeStateStatus") == "BEHIND":
             return "stale-branch"
+        if auto and not live and pr.get("ci") == "pass" and pr.get("mergeable") == "MERGEABLE":
+            return "merge"                      # green + mergeable but nobody is merging it
     return None
 
 
@@ -456,16 +535,21 @@ def status_since(p):
     return {n["id"]: (n.get("fieldValueByName") or {}).get("updatedAt") or "" for n in nodes}
 
 
+def _comment(c, when="created_at"):
+    return {"author": {"login": (c.get("user") or {}).get("login", "")}, "body": c.get("body") or "",
+            "createdAt": c.get(when) or "", "submittedAt": c.get(when) or ""}
+
+
 def _issue_comments(repo, n):
-    d = _json(["gh", "issue", "view", str(n), "-R", repo, "--json", "comments"])
-    return d.get("comments") or [] if isinstance(d, dict) else []
+    return [_comment(c) for c in (_rest(f"repos/{repo}/issues/{n}/comments?per_page=100") or [])]
 
 
 def _pr_activity(repo, pr):
-    d = _json(["gh", "pr", "view", str(pr), "-R", repo, "--json", "comments,reviews,commits"])
-    if not isinstance(d, dict):
-        return [], [], []
-    return d.get("comments") or [], d.get("reviews") or [], d.get("commits") or []
+    comments = _issue_comments(repo, pr)
+    reviews = [_comment(r, "submitted_at") for r in (_rest(f"repos/{repo}/pulls/{pr}/reviews?per_page=100") or [])]
+    commits = [{"committedDate": ((c.get("commit") or {}).get("committer") or {}).get("date", "")}
+               for c in (_rest(f"repos/{repo}/pulls/{pr}/commits?per_page=100") or [])]
+    return comments, reviews, commits
 
 
 def scan_board(p):
@@ -495,7 +579,8 @@ def scan_board(p):
         elif bi.status == "In review" and bi.pr:
             comments, reviews, commits = _pr_activity(repo, bi.pr["number"])
         bi.reason = classify(bi, comments, reviews, commits, live=_is_live(bi.worktree, cwds),
-                             bot=bot, since=since.get(bi.item_id, ""))
+                             bot=bot, since=since.get(bi.item_id, ""),
+                             auto=p["repos"].get(repo, {}).get("auto_approve", False))
         items.append(bi)
     return items
 
@@ -567,22 +652,67 @@ def run_iteration(projects, scans=None):
                 continue
             log(f"board: {len(todo)} actionable — {', '.join(sorted({b.reason for b in todo}))}")
         log(f"=== iteration: claude (opus) for project #{num} ({', '.join(p['repos'])}) ===")
-        subprocess.run(
-            [RALPH_CLAUDE, "PM", "-p", instruction, "--model", MODEL, "--permission-mode", "auto"],
-            env=env())
+        out = _run_pass([RALPH_CLAUDE, "PM", "-p", instruction, "--model", MODEL,
+                         "--permission-mode", "auto"])
+        global QUOTA_UNTIL
+        until = quota_reset(out or "")
+        if until:
+            QUOTA_UNTIL = max(QUOTA_UNTIL, until)
+            log(f"quota hit — will wake at {datetime.fromtimestamp(until).strftime('%H:%M')}")
     return fresh
+
+
+def _run_pass(cmd):
+    """Run one opus pass, streaming its output to our stdout; returns the output for quota parsing."""
+    proc = subprocess.Popen(cmd, env=env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    out = []
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+        out.append(line)
+    proc.wait()
+    return "".join(out)
+
+
+QUOTA_UNTIL = 0.0   # epoch: when the subscription quota resets (0 = not limited)
+
+
+def quota_reset(text, now=None):
+    """Epoch to wake at (reset + 60s) if `text` carries a Claude 'hit your limit … resets 7:20am (TZ)'
+    message, else None. Unparseable reset -> None (the 1h timer still covers it)."""
+    if not re.search(r"hit your (?:\S+ )?limit", text):
+        return None
+    m = re.search(r"resets\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*\(([^)]+)\)", text, re.I)
+    if not m:
+        return None
+    from zoneinfo import ZoneInfo
+    from datetime import timedelta
+    try:
+        tz = ZoneInfo(m.group(4))
+    except Exception:
+        return None
+    h = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
+    cur = datetime.fromtimestamp(now if now is not None else time.time(), tz)
+    at = cur.replace(hour=h, minute=int(m.group(2) or 0), second=0, microsecond=0)
+    if at <= cur:
+        at += timedelta(days=1)
+    return at.timestamp() + 60
 
 
 def wait_for_trigger(projects, seen, wake_mtime):
     """Block until a GitHub change, a wake-file touch, or MAX_WAIT. Returns reason."""
     deadline = time.time() + MAX_WAIT
+    if QUOTA_UNTIL > time.time():                  # quota-limited: wake right after the reset instead
+        deadline = min(deadline, QUOTA_UNTIL)
     while time.time() < deadline:
-        time.sleep(POLL)
+        time.sleep(max(0, min(POLL, deadline - time.time())))
         if WAKE.exists() and WAKE.stat().st_mtime != wake_mtime:
             return "process-done"
-        if gh_fingerprint(projects) != seen:
+        fp = gh_fingerprint(projects)
+        if fp is not None and seen is not None and fp != seen:
             return "github-update"
-    return "1h-timer"
+        if seen is None and fp is not None:      # baseline failed earlier: adopt the first good read
+            seen = fp
+    return "quota-reset" if 0 < QUOTA_UNTIL <= time.time() + 1 else "1h-timer"
 
 
 def main(projects):
@@ -600,6 +730,24 @@ def main(projects):
 
 
 def selftest():
+    # fingerprint: REST rows parse, ignore label filtered, ANY failure -> None (never a fake change)
+    class _P:
+        def __init__(self, out="", rc=0): self.stdout, self.returncode, self.stderr = out, rc, "boom"
+    pj = [normalize({"repo": "x/y", "project_number": 1, "project_id": "P", "status_field_id": "F",
+                     "path": "/tmp/x"})]
+    rows = f"3\t2026-01-01T00:00:00Z\tbug\n4\t2026-01-02T00:00:00Z\t{IGNORE},x\n"
+    assert gh_fingerprint(pj, run=lambda *a, **k: _P(rows)) == {"x/y#3": "2026-01-01T00:00:00Z"}
+    assert gh_fingerprint(pj, run=lambda *a, **k: _P("", 1)) is None
+    # quota parsing: wake 60s after the stated reset, in the stated tz; next day if already past
+    from zoneinfo import ZoneInfo
+    jt = ZoneInfo("Asia/Jerusalem")
+    n = datetime(2026, 11, 27, 4, 5, tzinfo=jt).timestamp()
+    msg = "You've hit your 5-hour limit · resets 7:20am (Asia/Jerusalem)"
+    assert quota_reset(msg, n) == datetime(2026, 11, 27, 7, 20, tzinfo=jt).timestamp() + 60
+    late = datetime(2026, 11, 27, 8, 0, tzinfo=jt).timestamp()
+    assert quota_reset(msg, late) == datetime(2026, 11, 28, 7, 20, tzinfo=jt).timestamp() + 60
+    assert quota_reset("You've hit your limit · resets 3pm (UTC)", n) is not None
+    assert quota_reset("all fine", n) is None and quota_reset("hit your limit, no time", n) is None
     e = env()
     assert e["OTEL_RESOURCE_ATTRIBUTES"] == "usage_mode=ralph,agent_type=PM"
     assert e["OTEL_EXPORTER_OTLP_ENDPOINT"] == OTEL_ENDPOINT
@@ -632,6 +780,15 @@ def selftest():
     s = build_instruction(p, {"Done": "opt9"})
     assert "acme/widget" in s and "acme/api" in s and "/tmp/widget-wt" in s
     assert "spans MULTIPLE repos" in s and "content.repository" in s
+    assert "AUTO-APPROVE" not in s and AUTO_LABEL not in s      # no repo opted in -> no auto rules
+    pa = normalize({"project_number": 2, "project_id": "PID", "status_field_id": "FID",
+                    "repos": {"acme/widget": "/tmp/widget",
+                              "acme/api": {"path": "/tmp/api", "auto_approve": True,
+                                           "default_branch": "main"}}})
+    sa = build_instruction(pa, {"Done": "opt9"})
+    assert "AUTO-APPROVE repos (acme/api)" in sa and AUTO_LABEL in sa and "ESCALATION TRIGGERS" in sa
+    assert "default branch `main`" in sa and "gh pr merge" in sa and "Blocked by #n" in sa
+    assert pa["repos"]["acme/widget"]["auto_approve"] is False
     assert "RTL Hebrew mockups." in s and "Done=opt9" in s and RALPH_SH in s and "CompuDesk" not in s
     # dispatched agents spawn via the wrapper so usage_mode=ralph can't leak to interactive
     assert RALPH_CLAUDE in s and "bare `claude`" in s
@@ -656,6 +813,7 @@ def selftest():
     assert "UNKNOWN" in s                      # transient GitHub state must not trigger a rebase
     assert "rebase onto origin/master" in s and "--force-with-lease" in s
     assert "no new features" in s              # rebase executor must not smuggle in feature work
+    assert "TERMINATE any process" in s and "Do not schedule wakeups" in s  # finished executors exit
     # ── board scan / actionable gate ──────────────────────────────────────────
     def bi(**kw):
         d = dict(repo="acme/widget", number=7, item_id="PVTI_x", title="t", status="", size="",
@@ -710,6 +868,19 @@ def selftest():
     assert classify(bi(status="In review", pr={**ok, "mergeable": "CONFLICTING"}), bot=B) == "stale-branch"
     assert classify(bi(status="In review", pr={**ok, "mergeStateStatus": "BEHIND"}), bot=B) == "stale-branch"
     assert classify(bi(status="In review", pr={**ok, "mergeable": "UNKNOWN"}), bot=B) is None  # recomputing
+    # auto-approve: AUTO_LABEL dispatches and merges ONLY on an opted-in repo
+    A = [AUTO_LABEL]
+    assert classify(bi(status="Ready For Agent", labels=A), bot=B, auto=True) == "dispatch"
+    assert classify(bi(status="Ready For Agent", labels=A), bot=B) is None          # repo not opted in
+    assert classify(bi(status="Ready For Agent"), bot=B, auto=True) is None         # opted in, no label
+    assert classify(bi(status="In review", labels=A, pr=ok), bot=B, auto=True) == "merge"
+    assert classify(bi(status="In review", labels=A, pr=ok), bot=B, auto=True, live=True) is None
+    assert classify(bi(status="In review", labels=A, pr={**ok, "ci": "pending"}), bot=B, auto=True) is None
+    assert classify(bi(status="In review", labels=A, pr=ok), bot=B) is None
+    assert classify(bi(status="In review", pr=ok), bot=B, auto=True) is None
+    # review feedback still wins over merging
+    assert classify(bi(status="In review", labels=A, pr=ok), [hum(T3)], commits=[{"committedDate": T2}],
+                    bot=B, auto=True) == "review-feedback"
     # parked boards are exactly what the gate is for
     assert classify(bi(status="Ready For Human"), bot=B) is None
     assert classify(bi(status="Done"), bot=B) is None
@@ -744,11 +915,11 @@ def selftest():
     finally:
         subprocess.run = _run
     # the gate itself: idle boards skip the opus pass, scan failures still run it (fail OPEN)
-    global scan_board, status_opts
-    _scan, _opts, _run, calls = scan_board, status_opts, subprocess.run, []
+    global scan_board, status_opts, _run_pass, QUOTA_UNTIL
+    _scan, _opts, _run, calls = scan_board, status_opts, _run_pass, []
     try:
         status_opts = lambda p: {"Done": "opt9"}
-        subprocess.run = lambda *a, **k: calls.append(a)
+        _run_pass = lambda cmd: calls.append(cmd) or ""
         proj = [normalize({"repo": "x/y", "project_number": 9, "project_id": "P",
                            "status_field_id": "F", "path": "/tmp/x"})]
         scan_board = lambda p: [bi(status="Ready For Human"), bi(status="Done", number=8)]
@@ -766,8 +937,14 @@ def selftest():
         status_opts = boom                        # status_opts failure still skips the project
         run_iteration(proj)
         assert len(calls) == 2
+        # a pass that hits the quota arms QUOTA_UNTIL so wait_for_trigger wakes at the reset
+        status_opts = lambda p: {"Done": "opt9"}
+        _run_pass = lambda cmd: calls.append(cmd) or "You've hit your 5-hour limit · resets 7:20am (UTC)"
+        QUOTA_UNTIL = 0.0
+        run_iteration(proj)
+        assert QUOTA_UNTIL > time.time(), "quota message must arm the reset wake"
     finally:
-        scan_board, status_opts, subprocess.run = _scan, _opts, _run
+        scan_board, status_opts, _run_pass, QUOTA_UNTIL = _scan, _opts, _run, 0.0
 
     # lock acquire -> reject second -> release
     global LOCK
