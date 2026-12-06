@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Wake OpenClaw in the owner's dev group with an investigator's final report.
+#
+#   report-to-openclaw "<project> #<n>: <one-line outcome>" ["<issue or PR url>"]
+#
+# Config: ~/.config/dev-workflow/env  (kept out of git)
+#   OPENCLAW_DEV_GROUP=<whatsapp group jid>     e.g. 1203...@g.us
+#
+# Runs detached: OpenClaw may close this session's tmux window as part of handling the report.
+# Log: ~/.local/state/dev-workflow/report.log
+set -euo pipefail
+
+line="${1:?usage: report-to-openclaw \"<project> #<n>: <outcome>\" [url]}"
+url="${2:-}"
+
+conf="${DEV_WORKFLOW_ENV:-$HOME/.config/dev-workflow/env}"
+[[ -r "$conf" ]] || { echo "report-to-openclaw: missing $conf (needs OPENCLAW_DEV_GROUP)" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$conf"
+: "${OPENCLAW_DEV_GROUP:?OPENCLAW_DEV_GROUP not set in $conf}"
+
+window=""
+if [[ -n "${TMUX:-}" ]]; then
+  window="$(tmux display-message -p '#S:#I (#W)' 2>/dev/null || true)"
+fi
+
+msg="[investigator report] ${line}${url:+ — $url}
+Session: $(basename "$PWD")${window:+, tmux window $window}.
+Relay this to the owner in one or two lines (lead with anything needed from them), then close that tmux window if it is still open."
+
+state="$HOME/.local/state/dev-workflow"
+mkdir -p "$state"
+printf '%s %s\n' "$(date -Is)" "$line${url:+ $url}" >> "$state/report.log"
+
+setsid nohup openclaw agent \
+  --session-key "agent:main:whatsapp:group:${OPENCLAW_DEV_GROUP}" \
+  --message "$msg" \
+  --deliver --reply-channel whatsapp --reply-to "$OPENCLAW_DEV_GROUP" \
+  --timeout 600 --json >> "$state/report.log" 2>&1 < /dev/null &
+
+echo "Reported to OpenClaw (log: $state/report.log)."
