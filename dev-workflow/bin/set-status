@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Put an issue on its project board (if missing) and set its Status.
+
+    set-status <owner/repo> <issue-number> "<Status name>"
+    set-status roisnir/dana-tron 180 "Ready For Agent"
+
+Board and field ids come from ~/.ralph-orchestrator/projects.json (or $RALPH_PROJECTS).
+Prints the item id and the new Status. Exit 1 on any failure, with the reason on stderr.
+"""
+import json
+import os
+import subprocess
+import sys
+
+
+def die(msg):
+    print(f"set-status: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def gh(*args):
+    r = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"gh {' '.join(args[:3])}…: {r.stderr.strip()}")
+    return r.stdout
+
+
+def board_for(repo):
+    path = os.environ.get("RALPH_PROJECTS", os.path.expanduser("~/.ralph-orchestrator/projects.json"))
+    for p in json.load(open(path))["projects"]:
+        if p.get("repo") == repo or repo in p.get("repos", {}):
+            return p
+    die(f"{repo} is not in {path}")
+
+
+def main():
+    if len(sys.argv) != 4:
+        die(__doc__.strip().splitlines()[2].strip())
+    repo, number, status = sys.argv[1], sys.argv[2], sys.argv[3]
+    owner = repo.split("/")[0]
+    p = board_for(repo)
+
+    fields = json.loads(gh("project", "field-list", str(p["project_number"]), "--owner", owner, "--format", "json"))
+    field = next((f for f in fields["fields"] if f["id"] == p["status_field_id"]), None)
+    if not field:
+        die("status field from projects.json not found on the board")
+    option = next((o for o in field["options"] if o["name"].lower() == status.lower()), None)
+    if not option:
+        die(f"unknown Status {status!r}; one of: {', '.join(o['name'] for o in field['options'])}")
+
+    url = f"https://github.com/{repo}/issues/{number}"
+    item = json.loads(gh("project", "item-add", str(p["project_number"]), "--owner", owner, "--url", url, "--format", "json"))
+    gh("project", "item-edit", "--id", item["id"], "--project-id", p["project_id"],
+       "--field-id", p["status_field_id"], "--single-select-option-id", option["id"])
+    print(f"{repo}#{number} → {option['name']} (item {item['id']})")
+
+
+if __name__ == "__main__":
+    main()
