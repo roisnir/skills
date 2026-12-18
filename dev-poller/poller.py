@@ -19,6 +19,7 @@ State:   ~/.local/state/dev-poller/state.json (or $DEV_POLLER_STATE)
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -143,12 +144,12 @@ def read_deploy(path, offset):
     size = p.stat().st_size
     if offset is None or size < offset:              # baseline reads it all (alerts muted), or rotated
         offset = 0
-    with open(p, errors="replace") as f:
+    with open(p, "rb") as f:                         # bytes: offsets must match the file exactly
         f.seek(offset)
         chunk = f.read()
-    done = chunk.rsplit("\n", 1)[0] + "\n" if "\n" in chunk else ""   # whole lines only
-    lines = [l for l in done.splitlines() if l[:4].isdigit()]
-    return {"lines": lines, "offset": offset + len(done.encode()),
+    done = chunk[:chunk.rfind(b"\n") + 1]            # whole lines only
+    lines = [l.strip() for l in done.decode("utf-8", "replace").split("\n") if l[:4].isdigit()]
+    return {"lines": lines, "offset": offset + len(done),
             "failed_marker": (p.parent / "deploy.failed").exists()}
 
 
@@ -345,11 +346,13 @@ def send_alerts(group, alerts):
 def wake_openclaw(group, wakes):
     msg = ("[poller event]\n" + "\n".join(f"- {w}" for w in wakes)
            + "\nHandle each as the dev skill's \"Poller events\" section says.")
-    with open(STATE.parent / "wake.log", "a") as out:
-        subprocess.Popen(["openclaw", "agent", "--session-key", f"agent:main:whatsapp:group:{group}",
-                          "--message", msg, "--deliver", "--reply-channel", "whatsapp", "--reply-to", group,
-                          "--timeout", "900", "--json"],
-                         stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    # Its own transient unit: systemd kills a oneshot service's leftover processes when it exits,
+    # and OpenClaw's turn can outlast this pass. Output: journalctl --user -u dev-poller-wake-*
+    openclaw = shutil.which("openclaw") or str(HOME / ".local/bin/openclaw")
+    subprocess.run(["systemd-run", "--user", "--collect", "--quiet", f"--unit=dev-poller-wake-{int(time.time())}",
+                    "--", openclaw, "agent", "--session-key", f"agent:main:whatsapp:group:{group}",
+                    "--message", msg, "--deliver", "--reply-channel", "whatsapp", "--reply-to", group,
+                    "--timeout", "900", "--json"], check=True, capture_output=True, text=True, timeout=30)
 
 
 def main():
@@ -359,7 +362,8 @@ def main():
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
     snap = collect(state, projects(), cfg.get("ORCH_PANE", "main:3.1"))
     alerts, wakes, new = detect(state, snap)
-    alerts = new.pop("pending_alerts", []) + alerts            # retry what the gateway refused last time
+    alerts = new.pop("pending_alerts", []) + alerts            # retry what failed to go out last time
+    wakes = new.pop("pending_wakes", []) + wakes
     for e in snap["errors"]:
         log(f"skip: {e}")
     if dry:
@@ -374,8 +378,12 @@ def main():
             new["pending_alerts"] = alerts
             log(f"alert send failed, will retry: {e}")
     if wakes:
-        wake_openclaw(group, wakes)
-        log(f"woke OpenClaw: {wakes}")
+        try:
+            wake_openclaw(group, wakes)
+            log(f"woke OpenClaw: {wakes}")
+        except Exception as e:
+            new["pending_wakes"] = wakes
+            log(f"wake failed, will retry: {e}")
     STATE.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATE.with_suffix(".tmp")
     tmp.write_text(json.dumps(new, indent=1))

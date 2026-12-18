@@ -132,5 +132,22 @@ class Events(unittest.TestCase):
         self.assertEqual(st["board"][R], {"1": "In review"})
 
 
+class DeployLog(unittest.TestCase):
+    def test_offsets_are_bytes_even_with_carriage_returns(self):
+        import tempfile, os
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "deploy.log")
+        with open(p, "wb") as f:
+            f.write(b"2026-12-01T00:00:00+02:00 deployed abc1234 ok\r\n Container x  Started \r\r\n\xff\n")
+        first = poller.read_deploy(p, None)
+        self.assertEqual(first["offset"], os.path.getsize(p))
+        self.assertEqual(first["lines"], ["2026-12-01T00:00:00+02:00 deployed abc1234 ok"])
+        with open(p, "ab") as f:
+            f.write(b"2026-12-02T00:00:00+02:00 build failed\n2026-12-02T00:0")   # last line still being written
+        second = poller.read_deploy(p, first["offset"])
+        self.assertEqual(second["lines"], ["2026-12-02T00:00:00+02:00 build failed"])
+        self.assertEqual(poller.read_deploy(p, second["offset"])["lines"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
