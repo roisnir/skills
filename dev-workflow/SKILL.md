@@ -53,10 +53,14 @@ Pick the branch your brief or the owner names:
 
 ## Finishing
 
-Every session ends with something visible on GitHub (an issue filed, a comment posted), then one report to OpenClaw:
+Every session ends with something visible on GitHub (an issue filed, a comment posted).
+
+**Interactive session** (Remote Control, the owner working with you): the session stays open until the owner approves closing it. When the work is done, show the outcome and the GitHub link, then ask "Close this session?". On the owner's yes, and only then, send one report to OpenClaw:
 
 ```bash
 ~/.claude/skills/dev-workflow/bin/report-to-openclaw "<project> #<n>: <one-line outcome>" "<issue or PR url>"
 ```
 
-OpenClaw relays it to the owner's dev group and closes your session window. Run it once, at the end.
+OpenClaw relays it to the owner's dev group and closes your session window, so the report is the last thing you do. If the owner wants more, keep working and ask again when it's done.
+
+**One-shot run** (`claude -p`): your answer is the result; OpenClaw reads it directly. No report.
