@@ -24,3 +24,21 @@ Install by linking: `ln -sfn ~/dev/skills/dev-workflow ~/.claude/skills/dev-work
 
 - `set-status <owner/repo> <n> "<Status>"` — adds an issue to its board (from `~/.ralph-orchestrator/projects.json`) and sets the Status.
 - `report-to-openclaw "<line>" [url]` — wakes OpenClaw in the dev WhatsApp group; needs `OPENCLAW_DEV_GROUP` in `~/.config/dev-workflow/env` (not in git).
+
+---
+
+## [dev-poller](./dev-poller/)
+
+Not a skill: a script a systemd user timer runs every 150 s. It watches the orchestrator's projects and tells the owner's WhatsApp dev group, with no agent and no quota spent on detection.
+
+- **Sent directly** (`openclaw message send`): a deploy or backup failure in the repo's deploy log, `deploy.failed` set, health down or back, the orchestrator not running or paused on quota, an open issue left off its board.
+- **Wakes OpenClaw** (`openclaw agent`, one call per pass): an item moved to Ready For Human or Needs Info, CI red for 30 min at the same commit, a deploy to verify, In progress with no activity for 6 h.
+
+Each event fires once; the first run records a baseline and sends nothing. It reads `~/.ralph-orchestrator/projects.json`, including the optional per-repo keys `health_url` and `deploy_log`, and `OPENCLAW_DEV_GROUP` from `~/.config/dev-workflow/env`. State and logs are in `~/.local/state/dev-poller/`.
+
+```bash
+cp dev-poller/systemd/dev-poller.* ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now dev-poller.timer
+python3 dev-poller/poller.py --dry-run          # print what one pass would send
+python3 -m unittest dev-poller/test_poller.py   # detection tests
+```

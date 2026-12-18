@@ -1,0 +1,9 @@
+[Unit]
+Description=dev-poller: one pass over the orchestrator's projects, alerts to the WhatsApp dev group
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/dev/skills/dev-poller/poller.py
+TimeoutStartSec=300
+Nice=10
