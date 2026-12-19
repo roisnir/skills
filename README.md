@@ -22,6 +22,7 @@ The owner's workflow for repos the ralph orchestrator builds: board states, appr
 
 Install by linking: `ln -sfn ~/dev/skills/dev-workflow ~/.claude/skills/dev-workflow`. Helpers in `bin/`:
 
+- `file-issue <owner/repo> "<title>" <body-file> "<Status>" [label ...]`: files an issue and puts it on its board in one step.
 - `set-status <owner/repo> <n> "<Status>"` — adds an issue to its board (from `~/.ralph-orchestrator/projects.json`) and sets the Status.
 - `report-to-openclaw "<line>" [url]` — wakes OpenClaw in the dev WhatsApp group; needs `OPENCLAW_DEV_GROUP` in `~/.config/dev-workflow/env` (not in git).
 
