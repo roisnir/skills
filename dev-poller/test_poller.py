@@ -32,15 +32,15 @@ def run(state, *snaps):
     """Feed passes in order; return (alerts, wakes) of each pass and the final state."""
     out = []
     for s in snaps:
-        a, w, state = poller.detect(state, s)
-        out.append((a, w))
+        a, w, b, state = poller.detect(state, s)
+        out.append((a, w) if not b else (a, w, b))
     return out, state
 
 
 class Baseline(unittest.TestCase):
     def test_first_pass_fires_nothing_but_records(self):
         s = snap(100 * H, board={"1": item("Ready For Human"), "2": item("In progress", 0)},
-                 issues={"9": {"title": "x", "created": 0}},
+                 issues={"9": {"title": "x", "created": 0, "labels": []}},
                  deploy=["2026-12-01T00:00:00+02:00 deployed abc1234 ok", "2026-12-02T00:00:00+02:00 build failed"],
                  quota=["2026-12-01 10:00:00  quota hit — will wake at 11:00"])
         (res,), state = run({}, s)
@@ -80,13 +80,14 @@ class Events(unittest.TestCase):
         self.assertEqual(q1, ([], []))
         self.assertEqual(len(q2[1]), 1)
 
-    def test_off_board_issue_alerts_once_after_grace(self):
-        iss = {"7": {"title": "New thing", "created": 0}}
+    def test_off_board_issue_is_boarded_once_after_grace(self):
+        iss = {"7": {"title": "New thing", "created": 0, "labels": []},
+               "8": {"title": "Skip me", "created": 0, "labels": ["ultra-ralph"]}}
         b = {"1": item("In review")}
-        (p1, p2, p3), _ = run(self.state, snap(60, board=b, issues=iss), snap(20 * 60, board=b, issues=iss),
+        (p1, p2, p3), _ = run(self.state, snap(60, board=b, issues=iss), snap(6 * 60, board=b, issues=iss),
                               snap(30 * 60, board=b, issues=iss))
         self.assertEqual(p1, ([], []))
-        self.assertEqual(p2[0], ["o/app#7 is open but not on the board, so the orchestrator won't see it: New thing"])
+        self.assertEqual(p2, ([], [], [("o/app", "7", "New thing")]))
         self.assertEqual(p3, ([], []))
 
     def test_ci_red_wakes_after_executor_stops_once_per_sha(self):

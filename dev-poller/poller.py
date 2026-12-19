@@ -30,7 +30,8 @@ from pathlib import Path
 WAKE_STATUSES = ("Ready For Human", "Needs Info")
 STALE_AFTER = 6 * 3600          # In progress with no issue/PR activity
 CI_STOPPED_AFTER = 30 * 60      # red at the same head sha this long = the executor has stopped
-OFF_BOARD_AFTER = 15 * 60       # open issue with no board item this long
+OFF_BOARD_AFTER = 5 * 60        # open issue with no board item this long: board it as Needs Triage
+IGNORE_LABEL = "ultra-ralph"    # the orchestrator skips these; so does the backstop
 DOWN_AFTER = 2                  # consecutive failed passes before health/orchestrator alerts
 RED = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
 DEPLOY_OK = re.compile(r"^\S+ deployed ([0-9a-f]{7,40}) ok$")
@@ -134,7 +135,8 @@ def read_prs(repo, ci_cache):
 
 
 def read_open_issues(repo):
-    return {str(i["number"]): {"title": i["title"], "created": ts(i["created_at"])}
+    return {str(i["number"]): {"title": i["title"], "created": ts(i["created_at"]),
+                               "labels": [l["name"] for l in i.get("labels", [])]}
             for i in gh_json("api", f"repos/{repo}/issues?state=open&per_page=100")
             if "pull_request" not in i}
 
@@ -216,7 +218,7 @@ def detect(state, snap):
     first = not state.get("initialized")
     new = json.loads(json.dumps(state))
     new["initialized"] = True
-    alerts, wakes = [], []
+    alerts, wakes, board = [], [], []
 
     # board: moves into a status that waits on the owner; In progress gone quiet
     for repo, items in snap["board"].items():
@@ -247,11 +249,11 @@ def detect(state, snap):
             for n, i in issues.items():
                 key = f"{repo}#{n}"
                 if n not in items and now - i["created"] >= OFF_BOARD_AFTER \
+                        and IGNORE_LABEL not in i.get("labels", []) \
                         and key not in new.setdefault("offboard_fired", []):
                     new["offboard_fired"].append(key)
                     if not first:
-                        alerts.append(f"{repo}#{n} is open but not on the board, so the orchestrator "
-                                      f"won't see it: {i['title']}")
+                        board.append((repo, n, i["title"]))
             new["offboard_fired"] = [k for k in new.get("offboard_fired", [])
                                      if not k.startswith(repo + "#")
                                      or (k.split("#")[1] in issues and k.split("#")[1] not in items)]
@@ -331,7 +333,7 @@ def detect(state, snap):
             new["quota_last"] = fresh[-1][:19]
             if not first:
                 alerts.append("orchestrator paused on quota: " + fresh[-1][19:].strip().removeprefix("quota hit — "))
-    return alerts, wakes, new
+    return alerts, wakes, board, new
 
 
 # ── send ───────────────────────────────────────────────────────────────────────
@@ -355,19 +357,37 @@ def wake_openclaw(group, wakes):
                     "--timeout", "900", "--json"], check=True, capture_output=True, text=True, timeout=30)
 
 
+def put_on_board(board):
+    """Backstop for issues filed outside file-issue: Needs Triage, which the orchestrator triages."""
+    tool = Path(__file__).resolve().parent.parent / "dev-workflow/bin/set-status"
+    out = []
+    for repo, n, title in board:
+        r = subprocess.run([sys.executable, str(tool), repo, n, "Needs Triage"],
+                           capture_output=True, text=True, timeout=120)
+        if r.returncode == 0:
+            out.append(f"{repo}#{n} was off the board; added it as Needs Triage: {title}")
+        else:
+            out.append(f"{repo}#{n} is off the board and adding it failed ({r.stderr.strip()[:120]}), "
+                       f"so the orchestrator won't see it: {title}")
+        log(f"board backstop {repo}#{n}: rc={r.returncode} {r.stdout.strip()} {r.stderr.strip()[:200]}")
+    return out
+
+
 def main():
     dry = "--dry-run" in sys.argv
     cfg = env_file()
     group = cfg["OPENCLAW_DEV_GROUP"]
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
     snap = collect(state, projects(), cfg.get("ORCH_PANE", "main:3.1"))
-    alerts, wakes, new = detect(state, snap)
+    alerts, wakes, board, new = detect(state, snap)
+    if not dry:
+        alerts += put_on_board(board)
     alerts = new.pop("pending_alerts", []) + alerts            # retry what failed to go out last time
     wakes = new.pop("pending_wakes", []) + wakes
     for e in snap["errors"]:
         log(f"skip: {e}")
     if dry:
-        print(json.dumps({"alerts": alerts, "wakes": wakes, "errors": snap["errors"],
+        print(json.dumps({"alerts": alerts, "wakes": wakes, "board": board, "errors": snap["errors"],
                           "baseline": not state.get("initialized")}, indent=2))
         return
     if alerts:

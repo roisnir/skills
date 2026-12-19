@@ -31,7 +31,7 @@ Install by linking: `ln -sfn ~/dev/skills/dev-workflow ~/.claude/skills/dev-work
 
 Not a skill: a script a systemd user timer runs every 150 s. It watches the orchestrator's projects and tells the owner's WhatsApp dev group, with no agent and no quota spent on detection.
 
-- **Sent directly** (`openclaw message send`): a deploy or backup failure in the repo's deploy log, `deploy.failed` set, health down or back, the orchestrator not running or paused on quota, an open issue left off its board.
+- **Sent directly** (`openclaw message send`): a deploy or backup failure in the repo's deploy log, `deploy.failed` set, health down or back, the orchestrator not running or paused on quota. An open issue off its board for 5 min is added as Needs Triage (the backstop for issues filed outside `file-issue`; `ultra-ralph` issues are skipped), and the group is told.
 - **Wakes OpenClaw** (`openclaw agent`, one call per pass): an item moved to Ready For Human or Needs Info, CI red for 30 min at the same commit, a deploy to verify, In progress with no activity for 6 h.
 
 Each event fires once; the first run records a baseline and sends nothing. It reads `~/.ralph-orchestrator/projects.json`, including the optional per-repo keys `health_url` and `deploy_log`, and `OPENCLAW_DEV_GROUP` from `~/.config/dev-workflow/env`. State and logs are in `~/.local/state/dev-poller/`.
