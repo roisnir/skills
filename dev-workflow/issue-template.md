@@ -4,7 +4,13 @@ An issue is the executor's whole brief: it builds exactly what the body says, te
 
 ## Body
 
-Draft in a scratch file, then `gh issue create --repo <owner/repo> --title "<what changes, in user terms>" --body-file <file>`.
+Draft in a scratch file, then file it and put it on the board in one step:
+
+```bash
+~/.claude/skills/dev-workflow/bin/file-issue <owner/repo> "<what changes, in user terms>" <file> "<Status>" [label ...]
+```
+
+Status: Ready For Agent when the body is complete and the scope approved; Needs Triage or Needs Info (ask the question in the issue) while anything is still being discussed; Backlog when the owner wants it parked. An issue is never left off the board: decisions made after filing only move its Status (`bin/set-status <owner/repo> <n> "<Status>"`) or add labels. Exit 2 means it was filed but is not on the board; retry the printed command and tell the owner if it still fails.
 
 ```markdown
 ## Why
@@ -31,15 +37,8 @@ What to try on the live instance after deploy, and what to clean up afterwards.
 What this issue does not do, with links to the issues that do.
 ```
 
-## Labels and board
+## Labels
 
-1. Scope agreed with the owner → `product-approved`. The owner said it may auto-merge, the repo has `auto_approve`, and no escalation trigger applies → also `agent-approved`. Quote the owner's words in a comment for each label.
-2. Put it on the board and set the Status (the board does not add new issues by itself):
+Scope agreed with the owner → `product-approved`. The owner said it may auto-merge, the repo has `auto_approve`, and no escalation trigger applies → also `agent-approved`. Add each with a 🤖 comment quoting the owner's words; a label added later goes with a Status move if it changes what the orchestrator may do.
 
-   ```bash
-   ~/.claude/skills/dev-workflow/bin/set-status <owner/repo> <n> "Ready For Agent"
-   ```
-
-   Ready For Agent when the body is complete and approved; Needs Info when a product question is still open (ask it in the issue); Backlog when the owner wants it parked.
-
-Done when the issue shows on the board in that Status with its labels.
+Done when the issue shows on the board in its Status with its labels.
