@@ -208,6 +208,11 @@ never re-open the product discussion on an item that already has it.
      Product Brief. Follow the item's repo CLAUDE.md conventions. If too large for one PR, split with
      /to-issues. If it needs coordinated changes across repos, split into one linked issue per repo
      (sequenced by dependency) — never one PR spanning repos.
+   - EVERY issue you create (a split, a per-repo issue, a follow-up) goes on THIS board at once —
+     GitHub's auto-add does not cover it, and an issue off the board is invisible to this loop:
+     `gh project item-add {num} --owner {owner} --url <issue url> --format json` gives its item id;
+     then set its Status as above (`Ready For Agent` when it carries the confirmed brief, else
+     `Needs Triage`).
    - Set Status `Ready For Agent`.{notes}
 
 3. Reconcile, THEN dispatch.
@@ -798,6 +803,7 @@ def selftest():
     # two-phase triage: product gate stamps the label before the technical phase
     assert PRODUCT_LABEL in s and "PRODUCT phase" in s and "TECHNICAL phase" in s
     assert "HTML mockup" in s  # UI features get a visual mockup in the product phase
+    assert "EVERY issue you create" in s and "gh project item-add 2 --owner acme" in s  # new issues get boarded
     # dead-executor reconciliation: In-progress items whose executor vanished must be recovered
     assert "Reconcile" in s and "executor gone" in s and "wedges a concurrency slot" in s
     assert "/proc/[0-9]*/cwd" in s and "readlink" in s  # liveness via readlink on worktree cwd (eza-safe)
