@@ -40,8 +40,9 @@ def main():
     owner = repo.split("/")[0]
     p = board_for(repo)
 
-    fields = json.loads(gh("project", "field-list", str(p["project_number"]), "--owner", owner, "--format", "json"))
-    field = next((f for f in fields["fields"] if f["id"] == p["status_field_id"]), None)
+    # one point of the owner's GraphQL quota; `gh project field-list` costs ~100
+    q = "query($id:ID!){node(id:$id){... on ProjectV2SingleSelectField{options{id name}}}}"
+    field = json.loads(gh("api", "graphql", "-f", f"query={q}", "-f", f"id={p['status_field_id']}"))["data"]["node"]
     if not field:
         die("status field from projects.json not found on the board")
     option = next((o for o in field["options"] if o["name"].lower() == status.lower()), None)

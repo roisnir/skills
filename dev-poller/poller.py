@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """dev-poller: watch the orchestrator's projects and tell the owner's WhatsApp dev group.
 
-One pass per run (a systemd user timer runs it every ~150 s). No agent, no quota:
+One pass per run (a systemd user timer runs it every 5 min). No agent, no quota:
   - deterministic alerts (deploy or backup failed, health down, orchestrator down or paused on
     quota, an issue left off the board) go straight to the group with `openclaw message send`;
   - events that need judgment (Ready For Human, Needs Info, CI red and stopped, a deploy to

@@ -28,6 +28,7 @@ AUTO_LABEL = "agent-approved"       # on an auto_approve repo: counts as approva
 HERE = Path(__file__).resolve().parent            # scripts ship next to this file — portable across hosts
 RALPH_SH = str(HERE / "ralph.sh")
 RALPH_CLAUDE = str(HERE / "ralph-claude.sh")      # wrapper: always tags usage_mode=ralph
+BOARD_CMD = f"python3 {HERE / 'ralph-orchestrator.py'} --items"   # cheap board listing for the pass
 OTEL_ENDPOINT = "http://100.109.196.108:4317"
 
 POLL        = 60                   # seconds between GitHub polls
@@ -96,25 +97,121 @@ def load_projects(args):
 
 
 # ── per-project gh helpers ─────────────────────────────────────────────────────
+class RateLimited(RuntimeError):
+    """The board's GraphQL quota is spent; nothing can read a board before BOARD_UNTIL."""
+
+
+BOARD_UNTIL = 0.0   # epoch: no board call before this (0 = not limited)
+
+
+def _split_http(raw):
+    """`gh api -i` output -> ({lowercased header: value}, body)."""
+    head, _, body = raw.replace("\r\n", "\n").partition("\n\n")
+    return {k.strip().lower(): v.strip() for k, _, v in
+            (line.partition(":") for line in head.splitlines()[1:])}, body
+
+
+def board_reset(headers, text, now):
+    """Epoch to resume board calls at if this reply is a rate-limit refusal, else None."""
+    if not re.search(r"RATE_LIMIT|rate limit", text):
+        return None
+    if headers.get("retry-after", "").isdigit():             # secondary limit
+        return now + int(headers["retry-after"]) + 5
+    reset = headers.get("x-ratelimit-reset", "")
+    if headers.get("x-ratelimit-remaining") == "0" and reset.isdigit():
+        return max(int(reset), now) + 5
+    return now + 60                                          # secondary limit without a hint
+
+
+def _graphql(query, **variables):
+    """One Projects v2 query -> its `data`. Raises on any failure, RateLimited when the quota is spent.
+
+    These run on the operator's OWN GraphQL quota (5000 points/h): a GitHub App cannot read a
+    user-owned Project. So queries here ask only for the fields the loop uses, 1 point per 100 items;
+    `gh project item-list` and `field-list` cost ~100 points per call. Trust the refusal's own
+    headers, not `gh api rate_limit`: GitHub keeps several counters per user, and that endpoint can
+    show quota left while another counter is refusing calls."""
+    global BOARD_UNTIL
+    if time.time() < BOARD_UNTIL:
+        raise RateLimited(f"board quota spent until {datetime.fromtimestamp(BOARD_UNTIL):%H:%M}")
+    args = ["gh", "api", "-i", "graphql", "-f", f"query={query}"]
+    for k, v in variables.items():
+        args += ["-f", f"{k}={v}"]
+    r = subprocess.run(args, capture_output=True, text=True)
+    headers, body = _split_http(r.stdout or "")
+    try:
+        d = json.loads(body)
+    except ValueError:
+        d = {}
+    if r.returncode or d.get("errors") or not d.get("data"):
+        err = json.dumps(d["errors"]) if d.get("errors") else (r.stderr or "").strip() or "empty output"
+        until = board_reset(headers, f"{err} {r.stderr or ''}", time.time())
+        if until:
+            BOARD_UNTIL = until
+            log(f"!! GitHub board rate limit — no board calls until {datetime.fromtimestamp(until):%H:%M:%S}")
+            raise RateLimited(err[:160])
+        raise RuntimeError(f"board query: {err[:200]}")
+    return d["data"]
+
+
+OPTS_TTL = 3600     # s: Status options change only when someone edits the board's settings
+_OPTS = {}          # {status field id: (fetched at, {status name: option id})}
+
+
 def status_opts(p):
-    """Live {status name: option id} for the Status field — never hardcode (ids change on rename)."""
-    d = _json(["gh", "project", "field-list", str(p["project_number"]), "--owner", p["owner"], "--format", "json"])
-    fields = d.get("fields", []) if isinstance(d, dict) else d
-    status = next((f for f in fields if f.get("id") == p["status_field_id"]), None)
-    if status is None:  # transient gh hiccup (empty/partial fields) — don't crash the whole loop
-        raise RuntimeError(f"Status field {p['status_field_id']} not in field-list for project "
-                           f"#{p['project_number']} ({len(fields)} fields returned)")
-    return {o["name"]: o["id"] for o in status.get("options", [])}
+    """{status name: option id} for the Status field — never hardcode (ids change on rename). Cached
+    for OPTS_TTL; board_items() drops the entry early when an item carries an option it lacks."""
+    fid = p["status_field_id"]
+    if fid in _OPTS and time.time() - _OPTS[fid][0] < OPTS_TTL:
+        return _OPTS[fid][1]
+    node = _graphql("query($id:ID!){node(id:$id){... on ProjectV2SingleSelectField{options{id name}}}}",
+                    id=fid).get("node") or {}
+    if not node.get("options"):
+        raise RuntimeError(f"Status field {fid} has no options for project #{p['project_number']}")
+    opts = {o["name"]: o["id"] for o in node["options"]}
+    _OPTS[fid] = (time.time(), opts)
+    return opts
+
+
+_CONTENT = "number title body url repository{nameWithOwner} labels(first:50){nodes{name}}"
+ITEMS_Q = """query($id:ID!,$cursor:String){node(id:$id){... on ProjectV2{items(first:100,after:$cursor){
+pageInfo{hasNextPage endCursor} nodes{id
+status:fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name optionId updatedAt}}
+size:fieldValueByName(name:"Size"){... on ProjectV2ItemFieldSingleSelectValue{name}}
+priority:fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldSingleSelectValue{name}}
+content{type:__typename ... on DraftIssue{title body} ... on Issue{%s} ... on PullRequest{%s}}}}}}}""" % (
+    _CONTENT, _CONTENT)
+
+
+def board_items(p):
+    """Every item on the board, in `gh project item-list --format json` shape, plus `statusSince`
+    (when its Status was last set). Raises if any page fails: a partial board must not look idle."""
+    out, cursor = [], None
+    while True:
+        node = _graphql(ITEMS_Q, id=p["project_id"], **({"cursor": cursor} if cursor else {})).get("node")
+        if not node:
+            raise RuntimeError(f"project {p['project_id']} not found")
+        for n in node["items"]["nodes"]:
+            c, st = dict(n.get("content") or {}), n.get("status") or {}
+            labels = [x["name"] for x in (c.pop("labels", None) or {}).get("nodes") or []]
+            if c.get("repository"):
+                c["repository"] = c["repository"]["nameWithOwner"]
+            out.append({"id": n["id"], "title": c.get("title") or "", "content": c, "labels": labels,
+                        "status": st.get("name") or "", "statusSince": st.get("updatedAt") or "",
+                        "size": (n.get("size") or {}).get("name") or "",
+                        "priority": (n.get("priority") or {}).get("name") or ""})
+            cached = _OPTS.get(p["status_field_id"])
+            if st.get("optionId") and cached and st["optionId"] not in cached[1].values():
+                del _OPTS[p["status_field_id"]]              # board settings changed: refetch options
+        if not node["items"]["pageInfo"]["hasNextPage"]:
+            return out
+        cursor = node["items"]["pageInfo"]["endCursor"]
 
 
 def project_items(p):
     """Issue items on the project, excluding the ignore-labeled ones."""
-    d = _json(["gh", "project", "item-list", str(p["project_number"]), "--owner", p["owner"],
-               "--format", "json", "--limit", "200"])
-    items = d.get("items", []) if isinstance(d, dict) else d
-    return [it for it in items
-            if it.get("content", {}).get("type") == "Issue"
-            and IGNORE not in (it.get("labels") or [])]
+    return [it for it in board_items(p)
+            if it["content"].get("type") == "Issue" and IGNORE not in it["labels"]]
 
 
 # ── instruction ────────────────────────────────────────────────────────────────
@@ -159,7 +256,7 @@ those repos ONLY. Never apply `{AUTO_LABEL}` to, or auto-merge in, any other rep
     with just that review-and-merge instruction. After a merge: set Status `Done`, remove the
     worktree."""
     routing = ("This Project spans MULTIPLE repos. Every project item carries its own repo in "
-               "`content.repository` (from item-list) — do ALL git, PR, label, and worktree work in "
+               "`content.repository` (from the board listing) — do ALL git, PR, label, and worktree work in "
                "THAT repo, using its clone/worktrees path below:" if len(p["repos"]) > 1
                else "All items in this Project belong to one repo:")
     return f"""You are the triage+dispatch orchestrator for GitHub Project #{num} (owner {owner}).
@@ -170,7 +267,9 @@ Run ONE full pass over the whole board, then exit (an outer loop re-invokes you 
 
 Triage state lives in the Project Status field, NOT in labels.
 To set a status: `gh project item-edit --id <ITEM_ID> --project-id {pid} --field-id {fid} --single-select-option-id <OPT>`
-where <ITEM_ID> is the project item id from `gh project item-list {num} --owner {owner} --format json`
+where <ITEM_ID> is the project item id from `{BOARD_CMD} {num}`
+(prints the whole board as JSON: {{"items": [...]}}. Use it instead of `gh project item-list` or
+`field-list`, which cost 100x the GitHub quota, and tell every agent you spawn the same)
 and <OPT> is the option id for the target status (live ids): {optline}.
 Status pipeline (use the names exactly as above):
   Backlog (not started) / Needs Triage  -> you triage these
@@ -466,7 +565,7 @@ def _is_agent(c, bot):
     ponytail: the executors post under the operator's OWN account here, so the login alone cannot
     tell agent from human — we additionally require an agent marker in the body, which mistakes an
     agent comment for a human one (extra pass) rather than the reverse (silent stall). The two
-    identity-free signals (PUSH_GRACE, status_since) carry the cases markers miss. Upgrade path:
+    identity-free signals (PUSH_GRACE, statusSince) carry the cases markers miss. Upgrade path:
     give the executors a dedicated bot account/app token and drop all three heuristics."""
     login = ((c.get("author") or {}).get("login") or "")
     return login.endswith("[bot]") or (bool(bot) and login == bot
@@ -491,7 +590,8 @@ def _after(t, ref, grace=0):
 def classify(bi, comments=(), reviews=(), commits=(), live=False, bot="", since="", auto=False):
     """Which actionable rule `bi` matches, or None. Pure: all board state arrives as arguments.
 
-    `since` is when the item's Status was last set (see status_since). `auto` = the item's repo opted
+    `since` is when the item's Status was last set (`statusSince` in board_items: the only
+    identity-free way to tell "they replied" from "we asked and nobody answered"). `auto` = the item's repo opted
     in to auto_approve; only then does AUTO_LABEL stand in for a human approval / license a merge."""
     auto = auto and AUTO_LABEL in bi.labels
     human = [c for c in comments if not _is_agent(c, bot)]
@@ -519,22 +619,6 @@ def classify(bi, comments=(), reviews=(), commits=(), live=False, bot="", since=
     return None
 
 
-def status_since(p):
-    """{project item id: when its Status was last set}, {} if the query fails.
-
-    ponytail: `Needs Info` means the ball has been in the REPORTER's court since that moment, which
-    is the only identity-free way to tell "they replied" from "we asked and nobody answered" on a
-    board where the loop comments under the operator's own login. One graphql call per project, first
-    100 items; items past that fall back to the author check alone. Upgrade path: paginate, or drop
-    this once the executors post under their own bot account."""
-    q = ('query($id:ID!){node(id:$id){... on ProjectV2{items(first:100){nodes{id '
-         'fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{updatedAt}}}}}}}')
-    d = _json(["gh", "api", "graphql", "-f", f"query={q}", "-f", f"id={p['project_id']}"])
-    nodes = [] if not isinstance(d, dict) else \
-        (((d.get("data") or {}).get("node") or {}).get("items") or {}).get("nodes") or []
-    return {n["id"]: (n.get("fieldValueByName") or {}).get("updatedAt") or "" for n in nodes}
-
-
 def _comment(c, when="created_at"):
     return {"author": {"login": (c.get("user") or {}).get("login", "")}, "body": c.get("body") or "",
             "createdAt": c.get(when) or "", "submittedAt": c.get(when) or ""}
@@ -557,9 +641,10 @@ def scan_board(p):
 
     The single source of board truth — write_status() renders it and run_iteration() gates on it.
     Comments cost a gh call per item, so only the statuses whose rules need them pay for them."""
+    board = project_items(p)      # first: when the board quota is spent, skip the REST calls below
     ctx = {repo: _repo_ctx(repo, spec["path"]) for repo, spec in p["repos"].items()}
-    cwds, bot, since, items = _proc_cwds(), _me(), status_since(p), []
-    for it in sorted(project_items(p), key=lambda x: x["content"]["number"]):
+    cwds, bot, items = _proc_cwds(), _me(), []
+    for it in sorted(board, key=lambda x: x["content"]["number"]):
         repo, n = it["content"].get("repository") or "", it["content"]["number"]
         prs, wt = ctx.get(repo, ([], {}))
         pr = next((q for q in prs if _for_issue(q["headRefName"], n)), None)
@@ -579,7 +664,7 @@ def scan_board(p):
         elif bi.status == "In review" and bi.pr:
             comments, reviews, commits = _pr_activity(repo, bi.pr["number"])
         bi.reason = classify(bi, comments, reviews, commits, live=_is_live(bi.worktree, cwds),
-                             bot=bot, since=since.get(bi.item_id, ""),
+                             bot=bot, since=it["statusSince"],
                              auto=p["repos"].get(repo, {}).get("auto_approve", False))
         items.append(bi)
     return items
@@ -639,6 +724,9 @@ def run_iteration(projects, scans=None):
         if items is None:
             try:
                 items = scan_board(p)
+            except RateLimited as ex:        # the pass could not read the board either
+                log(f"!! skipping project #{num} this pass: {ex}")
+                continue
             except Exception as ex:
                 # ponytail: the gate fails OPEN. One wasted opus pass is far cheaper than a loop that
                 # silently no-ops because gh hiccuped. Upgrade path: retry the scan once before giving up.
@@ -699,7 +787,14 @@ def quota_reset(text, now=None):
 
 
 def wait_for_trigger(projects, seen, wake_mtime):
-    """Block until a GitHub change, a wake-file touch, or MAX_WAIT. Returns reason."""
+    """Block until a GitHub change, a wake-file touch, or MAX_WAIT. Returns reason.
+
+    While the board quota is spent no trigger can be acted on, so sleep through to its reset and run
+    then: that full pass covers whatever changed meanwhile."""
+    if BOARD_UNTIL > time.time():
+        while (left := BOARD_UNTIL - time.time()) > 0:
+            time.sleep(min(POLL, left))
+        return "board-quota-reset"
     deadline = time.time() + MAX_WAIT
     if QUOTA_UNTIL > time.time():                  # quota-limited: wake right after the reset instead
         deadline = min(deadline, QUOTA_UNTIL)
@@ -836,7 +931,7 @@ def selftest():
     assert classify(bi(status="Needs Info"), [bot(T1), hum(T2)], bot=B) == "technical"
     assert classify(bi(status="Needs Info"), [hum(T1), bot(T2)], bot=B) is None
     assert classify(bi(status="Needs Info"), [], bot=B) is None
-    # ...but only if they replied AFTER we handed them the ball (status_since), not months before
+    # ...but only if they replied AFTER we handed them the ball (statusSince), not months before
     assert classify(bi(status="Needs Info"), [hum(T1)], bot=B, since=T2) is None
     assert classify(bi(status="Needs Info"), [hum(T3)], bot=B, since=T2) == "technical"
     # a reply under OUR login but with no agent marker counts as human — the gate errs open
@@ -906,16 +1001,69 @@ def selftest():
             self.stdout, self.returncode, self.stderr = out, rc, ""
 
     _run = subprocess.run
-    try:                                              # status_since parses the graphql shape...
-        subprocess.run = lambda *a, **k: R(json.dumps({"data": {"node": {"items": {"nodes": [
-            {"id": "I1", "fieldValueByName": {"updatedAt": T1}}, {"id": "I2", "fieldValueByName": None}]}}}}))
-        assert status_since({"project_id": "P"}) == {"I1": T1, "I2": ""}
-        subprocess.run = lambda *a, **k: R("", 1)     # ...and degrades to the author check alone
-        assert status_since({"project_id": "P"}) == {}
+    global BOARD_UNTIL, scan_board, status_opts, _run_pass, QUOTA_UNTIL
+    def http(d, **h):                                 # `gh api -i` output
+        return "HTTP/2.0 200 OK\r\n" + "".join(f"{k.replace('_', '-')}: {v}\r\n" for k, v in h.items()) \
+            + "\r\n" + json.dumps(d)
+    def page(nodes, cursor=None):
+        return R(http({"data": {"node": {"items": {"nodes": nodes, "pageInfo": {
+            "hasNextPage": bool(cursor), "endCursor": cursor}}}}}))
+    def node(i, status, opt, kind="Issue", labels=()):
+        return {"id": f"I{i}", "size": {"name": "S"}, "priority": None,
+                "status": {"name": status, "optionId": opt, "updatedAt": T1} if status else None,
+                "content": {"type": kind, "number": i, "title": f"t{i}", "repository": {"nameWithOwner": "x/y"},
+                            "labels": {"nodes": [{"name": x} for x in labels]}}}
+    bp, sent = {"project_number": 9, "project_id": "P", "status_field_id": "F"}, []
+    def replies(*rs):
+        q = list(rs)
+        subprocess.run = lambda args, **k: sent.append(args) or q.pop(0)
+    try:
+        # options: one call, then cached; refetched after the TTL or when an item has an unknown option
+        opts = R(http({"data": {"node": {"options": [{"id": "o1", "name": "Done"}]}}}))
+        replies(opts, opts)
+        assert status_opts(bp) == status_opts(bp) == {"Done": "o1"} and len(sent) == 1
+        _OPTS["F"] = (time.time() - OPTS_TTL - 1, {"Done": "o1"})
+        status_opts(bp)
+        assert len(sent) == 2, "expired options must be refetched"
+        # items: every page, item-list shape, statusSince; only unignored issues reach the scan
+        replies(page([node(1, "Done", "o1"), node(2, None, None)], "CUR"),
+                page([node(3, "Done", "o1", "PullRequest"), node(4, "Done", "o1", labels=[IGNORE])]))
+        got = project_items(bp)
+        assert [(i["id"], i["status"], i["statusSince"]) for i in got] == [("I1", "Done", T1), ("I2", "", "")]
+        assert got[0]["content"]["repository"] == "x/y" and got[0]["size"] == "S" and got[0]["priority"] == ""
+        assert "cursor=CUR" in sent[-1] and "F" in _OPTS
+        replies(page([node(1, "Shipped", "o2")]))
+        board_items(bp)
+        assert "F" not in _OPTS, "an unknown option id must drop the cached options"
+        # a failed page raises (never a partial or empty board), and an ordinary failure sets no backoff
+        replies(page([node(1, "Done", "o1")], "CUR"), R("", 1))
+        try:
+            board_items(bp); assert False, "a failed page must raise"
+        except RateLimited:
+            assert False, "not a rate limit"
+        except RuntimeError:
+            pass
+        assert BOARD_UNTIL == 0.0
+        # RATE_LIMIT: back off until the reset the refusal names, with no further calls
+        reset = int(time.time()) + 900
+        replies(R(http({"errors": [{"type": "RATE_LIMIT", "message": "API rate limit already exceeded"}]},
+                       X_Ratelimit_Remaining=0, X_Ratelimit_Reset=reset), 1))
+        n = len(sent)
+        for _ in range(3):
+            try:
+                board_items(bp); assert False, "must raise RateLimited"
+            except RateLimited:
+                pass
+        assert len(sent) == n + 1 and BOARD_UNTIL == reset + 5
+        assert board_reset({"retry-after": "30"}, "secondary rate limit", 100) == 135
+        assert board_reset({}, "secondary rate limit", 100) == 160
+        assert board_reset({"x-ratelimit-remaining": "0", "x-ratelimit-reset": "9"}, "not found", 100) is None
+        BOARD_UNTIL = time.time() + 0.05              # the wait sleeps through the backoff, then fires
+        assert wait_for_trigger([], None, 0) == "board-quota-reset" and time.time() >= BOARD_UNTIL
     finally:
-        subprocess.run = _run
+        subprocess.run, BOARD_UNTIL = _run, 0.0
+        _OPTS.clear()
     # the gate itself: idle boards skip the opus pass, scan failures still run it (fail OPEN)
-    global scan_board, status_opts, _run_pass, QUOTA_UNTIL
     _scan, _opts, _run, calls = scan_board, status_opts, _run_pass, []
     try:
         status_opts = lambda p: {"Done": "opt9"}
@@ -934,6 +1082,12 @@ def selftest():
         scan_board = boom
         run_iteration(proj)
         assert len(calls) == 2, "fail OPEN: a broken scan must still run the pass"
+        def limited(p):
+            raise RateLimited("spent")
+        scan_board = limited
+        run_iteration(proj)
+        assert len(calls) == 2, "no pass without board quota: it could not read the board either"
+        scan_board = boom
         status_opts = boom                        # status_opts failure still skips the project
         run_iteration(proj)
         assert len(calls) == 2
@@ -971,6 +1125,7 @@ def parse_args(argv):
     ap.add_argument("--path", help="local repo path (single-repo mode)")
     ap.add_argument("--worktrees", help="worktrees base dir (default <path>/../<name>-wt)")
     ap.add_argument("--notes", help="project-specific prompt notes (single-repo mode)")
+    ap.add_argument("--items", type=int, metavar="N", help="print project N's board items as JSON and exit")
     ap.add_argument("--selftest", action="store_true")
     return ap.parse_args(argv)
 
@@ -979,5 +1134,13 @@ if __name__ == "__main__":
     args = parse_args(sys.argv[1:])
     if args.selftest:
         selftest()
+    elif args.items:
+        proj = next((p for p in load_projects(args) if p["project_number"] == args.items), None)
+        if proj is None:
+            sys.exit(f"project #{args.items} is not in the config")
+        try:
+            print(json.dumps({"items": board_items(proj)}, ensure_ascii=False))
+        except RuntimeError as ex:
+            sys.exit(f"board #{args.items}: {ex}")
     else:
         main(load_projects(args))
