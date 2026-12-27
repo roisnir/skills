@@ -1,9 +1,9 @@
 [Unit]
-Description=dev-poller every 150 s
+Description=dev-poller every 5 min
 
 [Timer]
 OnBootSec=2min
-OnUnitActiveSec=150s
+OnUnitActiveSec=5min
 AccuracySec=10s
 
 [Install]
