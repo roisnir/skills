@@ -19,6 +19,7 @@ State:   ~/.local/state/dev-poller/state.json (or $DEV_POLLER_STATE)
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -29,7 +30,8 @@ from pathlib import Path
 WAKE_STATUSES = ("Ready For Human", "Needs Info")
 STALE_AFTER = 6 * 3600          # In progress with no issue/PR activity
 CI_STOPPED_AFTER = 30 * 60      # red at the same head sha this long = the executor has stopped
-OFF_BOARD_AFTER = 15 * 60       # open issue with no board item this long
+OFF_BOARD_AFTER = 5 * 60        # open issue with no board item this long: board it as Needs Triage
+IGNORE_LABEL = "ultra-ralph"    # the orchestrator skips these; so does the backstop
 DOWN_AFTER = 2                  # consecutive failed passes before health/orchestrator alerts
 RED = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
 DEPLOY_OK = re.compile(r"^\S+ deployed ([0-9a-f]{7,40}) ok$")
@@ -133,7 +135,8 @@ def read_prs(repo, ci_cache):
 
 
 def read_open_issues(repo):
-    return {str(i["number"]): {"title": i["title"], "created": ts(i["created_at"])}
+    return {str(i["number"]): {"title": i["title"], "created": ts(i["created_at"]),
+                               "labels": [l["name"] for l in i.get("labels", [])]}
             for i in gh_json("api", f"repos/{repo}/issues?state=open&per_page=100")
             if "pull_request" not in i}
 
@@ -143,12 +146,12 @@ def read_deploy(path, offset):
     size = p.stat().st_size
     if offset is None or size < offset:              # baseline reads it all (alerts muted), or rotated
         offset = 0
-    with open(p, errors="replace") as f:
+    with open(p, "rb") as f:                         # bytes: offsets must match the file exactly
         f.seek(offset)
         chunk = f.read()
-    done = chunk.rsplit("\n", 1)[0] + "\n" if "\n" in chunk else ""   # whole lines only
-    lines = [l for l in done.splitlines() if l[:4].isdigit()]
-    return {"lines": lines, "offset": offset + len(done.encode()),
+    done = chunk[:chunk.rfind(b"\n") + 1]            # whole lines only
+    lines = [l.strip() for l in done.decode("utf-8", "replace").split("\n") if l[:4].isdigit()]
+    return {"lines": lines, "offset": offset + len(done),
             "failed_marker": (p.parent / "deploy.failed").exists()}
 
 
@@ -215,7 +218,7 @@ def detect(state, snap):
     first = not state.get("initialized")
     new = json.loads(json.dumps(state))
     new["initialized"] = True
-    alerts, wakes = [], []
+    alerts, wakes, board = [], [], []
 
     # board: moves into a status that waits on the owner; In progress gone quiet
     for repo, items in snap["board"].items():
@@ -246,11 +249,11 @@ def detect(state, snap):
             for n, i in issues.items():
                 key = f"{repo}#{n}"
                 if n not in items and now - i["created"] >= OFF_BOARD_AFTER \
+                        and IGNORE_LABEL not in i.get("labels", []) \
                         and key not in new.setdefault("offboard_fired", []):
                     new["offboard_fired"].append(key)
                     if not first:
-                        alerts.append(f"{repo}#{n} is open but not on the board, so the orchestrator "
-                                      f"won't see it: {i['title']}")
+                        board.append((repo, n, i["title"]))
             new["offboard_fired"] = [k for k in new.get("offboard_fired", [])
                                      if not k.startswith(repo + "#")
                                      or (k.split("#")[1] in issues and k.split("#")[1] not in items)]
@@ -330,7 +333,7 @@ def detect(state, snap):
             new["quota_last"] = fresh[-1][:19]
             if not first:
                 alerts.append("orchestrator paused on quota: " + fresh[-1][19:].strip().removeprefix("quota hit — "))
-    return alerts, wakes, new
+    return alerts, wakes, board, new
 
 
 # ── send ───────────────────────────────────────────────────────────────────────
@@ -345,11 +348,29 @@ def send_alerts(group, alerts):
 def wake_openclaw(group, wakes):
     msg = ("[poller event]\n" + "\n".join(f"- {w}" for w in wakes)
            + "\nHandle each as the dev skill's \"Poller events\" section says.")
-    with open(STATE.parent / "wake.log", "a") as out:
-        subprocess.Popen(["openclaw", "agent", "--session-key", f"agent:main:whatsapp:group:{group}",
-                          "--message", msg, "--deliver", "--reply-channel", "whatsapp", "--reply-to", group,
-                          "--timeout", "900", "--json"],
-                         stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    # Its own transient unit: systemd kills a oneshot service's leftover processes when it exits,
+    # and OpenClaw's turn can outlast this pass. Output: journalctl --user -u dev-poller-wake-*
+    openclaw = shutil.which("openclaw") or str(HOME / ".local/bin/openclaw")
+    subprocess.run(["systemd-run", "--user", "--collect", "--quiet", f"--unit=dev-poller-wake-{int(time.time())}",
+                    "--", openclaw, "agent", "--session-key", f"agent:main:whatsapp:group:{group}",
+                    "--message", msg, "--deliver", "--reply-channel", "whatsapp", "--reply-to", group,
+                    "--timeout", "900", "--json"], check=True, capture_output=True, text=True, timeout=30)
+
+
+def put_on_board(board):
+    """Backstop for issues filed outside file-issue: Needs Triage, which the orchestrator triages."""
+    tool = Path(__file__).resolve().parent.parent / "dev-workflow/bin/set-status"
+    out = []
+    for repo, n, title in board:
+        r = subprocess.run([sys.executable, str(tool), repo, n, "Needs Triage"],
+                           capture_output=True, text=True, timeout=120)
+        if r.returncode == 0:
+            out.append(f"{repo}#{n} was off the board; added it as Needs Triage: {title}")
+        else:
+            out.append(f"{repo}#{n} is off the board and adding it failed ({r.stderr.strip()[:120]}), "
+                       f"so the orchestrator won't see it: {title}")
+        log(f"board backstop {repo}#{n}: rc={r.returncode} {r.stdout.strip()} {r.stderr.strip()[:200]}")
+    return out
 
 
 def main():
@@ -358,12 +379,15 @@ def main():
     group = cfg["OPENCLAW_DEV_GROUP"]
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
     snap = collect(state, projects(), cfg.get("ORCH_PANE", "main:3.1"))
-    alerts, wakes, new = detect(state, snap)
-    alerts = new.pop("pending_alerts", []) + alerts            # retry what the gateway refused last time
+    alerts, wakes, board, new = detect(state, snap)
+    if not dry:
+        alerts += put_on_board(board)
+    alerts = new.pop("pending_alerts", []) + alerts            # retry what failed to go out last time
+    wakes = new.pop("pending_wakes", []) + wakes
     for e in snap["errors"]:
         log(f"skip: {e}")
     if dry:
-        print(json.dumps({"alerts": alerts, "wakes": wakes, "errors": snap["errors"],
+        print(json.dumps({"alerts": alerts, "wakes": wakes, "board": board, "errors": snap["errors"],
                           "baseline": not state.get("initialized")}, indent=2))
         return
     if alerts:
@@ -374,8 +398,12 @@ def main():
             new["pending_alerts"] = alerts
             log(f"alert send failed, will retry: {e}")
     if wakes:
-        wake_openclaw(group, wakes)
-        log(f"woke OpenClaw: {wakes}")
+        try:
+            wake_openclaw(group, wakes)
+            log(f"woke OpenClaw: {wakes}")
+        except Exception as e:
+            new["pending_wakes"] = wakes
+            log(f"wake failed, will retry: {e}")
     STATE.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATE.with_suffix(".tmp")
     tmp.write_text(json.dumps(new, indent=1))

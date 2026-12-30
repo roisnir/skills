@@ -16,7 +16,7 @@ The repo's own `CLAUDE.md` and `docs/PLAN.md` hold everything project-specific (
   - `product-approved` — the owner agreed the product scope.
   - `agent-approved` — dispatch and auto-merge are licensed (only on repos with `auto_approve`).
 - **Done** = merged, deployed and verified.
-- Read the board with GraphQL (`gh project item-list`) once, on demand; poll with REST only.
+- Read the board once, on demand, with `python3 ~/dev/skills/ralph-orchestrator.py --items <board number>` (same JSON as `gh project item-list`, at ~1% of the quota); poll with REST only.
 
 ## Authority
 

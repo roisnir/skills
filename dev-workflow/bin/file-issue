@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# File an issue and put it on its board in one step, so it is never invisible to the orchestrator.
+#
+#   file-issue <owner/repo> "<title>" <body-file> "<Status>" [label ...]
+#   file-issue roisnir/dana-tron "Search matches titles" /tmp/body.md "Needs Triage" enhancement
+#
+# Status: "Ready For Agent" when the body is complete and the scope approved; "Needs Triage" or
+# "Needs Info" while anything is still being discussed (move it later with set-status).
+# Approval labels (product-approved, agent-approved) still need a 🤖 comment quoting the owner.
+# Prints the issue url and its Status. Exit 1 if the issue could not be created; exit 2 if it was
+# created but is NOT on the board (say so to the owner: the orchestrator cannot see it).
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+repo="${1:?usage: file-issue <owner/repo> \"<title>\" <body-file> \"<Status>\" [label ...]}"
+title="${2:?title required}"
+body="${3:?body file required}"
+status="${4:?Status required, e.g. \"Needs Triage\" or \"Ready For Agent\"}"
+shift 4
+[[ -s "$body" ]] || { echo "file-issue: body file is empty or missing: $body" >&2; exit 1; }
+
+labels=()
+for l in "$@"; do labels+=(--label "$l"); done
+
+url="$(gh issue create --repo "$repo" --title "$title" --body-file "$body" "${labels[@]}")"
+n="${url##*/}"
+if ! out="$("$here/set-status" "$repo" "$n" "$status" 2>&1)"; then
+  echo "FILED BUT NOT ON THE BOARD: $url ($out)" >&2
+  echo "Retry: $here/set-status $repo $n \"$status\"" >&2
+  exit 2
+fi
+echo "$url — $out"
