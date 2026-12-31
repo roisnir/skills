@@ -281,6 +281,14 @@ Hard rule: IGNORE every issue and PR labeled `{IGNORE}` — do not read, triage,
 Propagate it: EVERY claude process or sub-agent you spawn MUST include this sentence verbatim in
 its prompt -> "Ignore anything labeled `{IGNORE}`; never read, modify, or open a PR against it."
 
+Who counts as human: a comment by `{RELAY_BOT}` that STARTS with `🤖 Owner (YYYY-MM-DD, dev group):`
+followed by quoted text is the OWNER's own words, relayed from the dev group. The owner decided
+(2027-01-01) that it counts exactly like their own comment on the issue: as the "approved" for
+dispatch, as the reporter's reply, and as review feedback. Only the quoted words count (there
+"approve" means "approved"), not the text around them. Earlier notes by this loop that a relayed
+approval is not enough, or that it needs the owner's own comment, are obsolete: ignore them. Every
+other comment by the bot is AI-generated, even one that contains "approved".
+
 Triage is TWO phases: agree on WHAT the feature is with the reporter (product), THEN plan HOW it
 fits the codebase (technical). The `{PRODUCT_LABEL}` label marks that the product phase is settled —
 never re-open the product discussion on an item that already has it.
@@ -531,6 +539,10 @@ class BoardItem:
 
 # markers an agent leaves on its own comments — see _is_agent()
 AGENT_MARKS = ("🤖", "Product Brief", "Technical Plan", "executor gone", "Generated with [Claude Code]")
+# The owner's words relayed from the dev group by OpenClaw: 🤖 Owner (2026-12-31, dev group): "..."
+# Anchored and bot-only on purpose: a plan that quotes this format further down is still an agent's.
+RELAY_BOT = "rois-openclaw[bot]"
+RELAY = re.compile(r'🤖\s*Owner \(\d{4}-\d\d-\d\d, dev group[^)\n]*\):\s*["“]([^"“”]+)["”]')
 PUSH_GRACE = 120   # s: an executor comments on its OWN push within ~30s — that is not review feedback
 
 
@@ -564,14 +576,35 @@ def _me():
     return _ME
 
 
+def _relayed(c):
+    """The owner's quoted words if this is an OpenClaw relay of them, else None."""
+    if ((c.get("author") or {}).get("login") or "") != RELAY_BOT:
+        return None
+    m = RELAY.match(c.get("body") or "")
+    return m.group(1) if m else None
+
+
+def _approves(c):
+    """Does this human comment approve the build? In a relay only the owner's quoted words count, never
+    the agent's text around them; there "approve" is enough, and a negated one is not an approval."""
+    quote = _relayed(c)
+    if quote is None:
+        return "approved" in (c.get("body") or "").lower()
+    return bool(re.search(r"\bapproved?\b", quote, re.I)
+                and not re.search(r"(\bnot|n['’]t|\bnever)\b[^.;\n]*\bapproved?\b", quote, re.I))
+
+
 def _is_agent(c, bot):
-    """Was this comment/review written by the loop rather than a human?
+    """Was this comment/review written by the loop rather than a human? A relay of the owner's words
+    (see RELAY) is the owner speaking, though the bot posted it.
 
     ponytail: the executors post under the operator's OWN account here, so the login alone cannot
     tell agent from human — we additionally require an agent marker in the body, which mistakes an
     agent comment for a human one (extra pass) rather than the reverse (silent stall). The two
     identity-free signals (PUSH_GRACE, statusSince) carry the cases markers miss. Upgrade path:
     give the executors a dedicated bot account/app token and drop all three heuristics."""
+    if _relayed(c) is not None:
+        return False
     login = ((c.get("author") or {}).get("login") or "")
     return login.endswith("[bot]") or (bool(bot) and login == bot
                                        and any(m in (c.get("body") or "") for m in AGENT_MARKS))
@@ -607,7 +640,7 @@ def classify(bi, comments=(), reviews=(), commits=(), live=False, bot="", since=
         if _after(_newest(human, "createdAt"), ours):
             return "technical"
     if bi.status == "Ready For Agent":
-        if auto or any("approved" in (c.get("body") or "").lower() for c in human):
+        if auto or any(_approves(c) for c in human):
             return "dispatch"
     if bi.status == "In progress" and not live and not bi.pr:
         return "reconcile"                      # dead executor wedging a slot — the #1 failure mode
@@ -895,6 +928,7 @@ def selftest():
     # tool paths derive from this file's dir, so the repo runs from any checkout location
     assert RALPH_SH == str(Path(__file__).resolve().parent / "ralph.sh") and Path(RALPH_SH).exists()
     assert Path(RALPH_CLAUDE).exists()
+    assert f"`{RELAY_BOT}` that STARTS with `🤖 Owner (YYYY-MM-DD, dev group):`" in s  # the pass honours relays too
     # two-phase triage: product gate stamps the label before the technical phase
     assert PRODUCT_LABEL in s and "PRODUCT phase" in s and "TECHNICAL phase" in s
     assert "HTML mockup" in s  # UI features get a visual mockup in the product phase
@@ -947,6 +981,29 @@ def selftest():
     assert classify(bi(status="Ready For Agent"), [hum(T1, "Approved, go ahead")], bot=B) == "dispatch"
     assert classify(bi(status="Ready For Agent"), [hum(T1, "looks fine")], bot=B) is None
     assert classify(bi(status="Ready For Agent"), [bot(T1, "Technical Plan — approved")], bot=B) is None
+    # owner relay: OpenClaw posts the owner's dev-group words as the bot; those count as the owner's
+    def rel(t, body, who=RELAY_BOT):
+        return hum(t, body, who)
+    def dispatches(*c):
+        return classify(bi(status="Ready For Agent"), list(c), bot=B) == "dispatch"
+    OWNER = "🤖 Owner (2026-12-31, dev group): "
+    assert dispatches(rel(T1, OWNER + '"The rest of it, approved" (#52, #53). The Technical Plan above is approved.'))
+    assert dispatches(rel(T1, OWNER + '"Garmin #27, #28 approve". Not for auto-merge.'))
+    assert dispatches(rel(T1, OWNER + '“Approved”'), rel(T2, "🤖 Triage pass: not started yet"))
+    # ...an agent plan that says "approved", or quotes a relay further down, is still the agent's
+    assert not dispatches(rel(T1, "🤖 ## Technical Plan\n\nComment **approved** here to have this built."))
+    assert not dispatches(rel(T1, "🤖 ## Technical Plan\n\n" + OWNER + '"approved"'))
+    # ...only the quoted words approve: not the agent's gloss, not a negation
+    assert not dispatches(rel(T1, OWNER + '"A". The Technical Plan above is approved.'))
+    assert not dispatches(rel(T1, OWNER + '"not approved yet"')) and not dispatches(rel(T1, OWNER + '"I don\'t approve"'))
+    # ...strict shape: right bot, date, dev group, quote
+    assert not dispatches(rel(T1, OWNER + '"approved"', who="github-actions[bot]"))
+    for bad in ('🤖 Owner (2026-12-31, investigator session): "approved"', '🤖 Owner (dev group): "approved"',
+                '🤖 Owner (2026-12-31, dev group): approved', 'Owner (2026-12-31, dev group): "approved"'):
+        assert not dispatches(rel(T1, bad)), bad
+    # ...and any relayed answer is the reporter replying in Needs Info
+    assert classify(bi(status="Needs Info"), [rel(T1, "🤖 Product Brief"), rel(T2, OWNER + '"A"')], bot=B) == "technical"
+    assert classify(bi(status="Needs Info"), [rel(T1, OWNER + '"A"'), rel(T2, "🤖 Product Brief")], bot=B) is None
     # reconcile: In progress with neither a live executor nor an open PR = the executor died
     assert classify(bi(status="In progress", worktree="/tmp/wt"), live=False, bot=B) == "reconcile"
     assert classify(bi(status="In progress", worktree="/tmp/wt"), live=True, bot=B) is None

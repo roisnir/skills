@@ -21,6 +21,13 @@ The repo's own `CLAUDE.md` and `docs/PLAN.md` hold everything project-specific (
 ## Authority
 
 - **Approval** is the owner's own words, given in this session or quoted with date from the dev group. Add `product-approved` / `agent-approved` only on that; quote it in an issue comment when you add one.
+- **Relaying the owner's dev-group words** to an issue or PR: start the comment with exactly this, on one line, then add any notes after the quote:
+
+  ```
+  🤖 Owner (YYYY-MM-DD, dev group): "<the owner's exact words>"
+  ```
+
+  The orchestrator treats it as the owner's own comment, so "approved" or "approve" inside the quote starts the build of a Ready For Agent issue. Only the quoted words count. Quote verbatim, on the issues the owner meant, and only what they really wrote; put context after the quote, never between `)` and `:`.
 - Mark everything you post on GitHub with 🤖 at the start.
 - Escalation triggers in the repo's `docs/PLAN.md` never get `agent-approved`; those PRs go to Ready For Human.
 - Deletions and irreversible actions: confirm with the owner each time.
